@@ -820,6 +820,29 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(!body.slice(ver, ver + 3).some((x) => x.startsWith("if:") || x.startsWith("continue-on-error")), "omp --version fails the job on every OS");
   });
 
+  // D-CI-EXITCODE-1: CI run 48844881728 (windows, node 24.15.0) showed only "test failed" for tests/prd8-index-search.test.mjs.
+  // When a test file process ends on its own, node emits a file-level test:fail with details.error.exitCode and signal;
+  // the spec reporter drops both. A second reporter prints one line per such file, and nothing for an ordinary failure.
+  test("the exit-code reporter names a test file whose process ended, with its exit code and signal (D-CI-EXITCODE-1)", () => {
+    // NODE_TEST_CONTEXT marks a file process of the outer run; without it the child is its own test run.
+    const { NODE_TEST_CONTEXT, ...env } = process.env;
+    const r = spawnSync(process.execPath, [
+      "--test", "--test-reporter=./tests/_lib/exit-code-reporter.mjs", "--test-reporter-destination=stdout",
+      "tests/fixtures/exit-code/ends-with-7.mjs", "tests/fixtures/exit-code/plain-fail.mjs",
+    ], { cwd: root, env, encoding: "utf8", windowsHide: true });
+    const ended = r.stdout.split("\n").filter((x) => x.startsWith("file process ended: "));
+    assert.equal(ended.length, 1, `one line for the file whose process ended:\n${r.stdout}\n${r.stderr}`);
+    assert.ok(ended[0].endsWith(`${path.join("exit-code", "ends-with-7.mjs")} exitCode=7 signal=null`), ended[0]);
+    assert.equal(r.status, 1, "the run still fails");
+  });
+
+  test("ci.yml: the v2 unit step runs the spec reporter and the exit-code reporter, both to stdout (D-CI-EXITCODE-1)", () => {
+    const l = lines(read(".github/workflows/ci.yml"));
+    const unit = l.indexOf('- run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/_lib/exit-code-reporter.mjs --test-reporter-destination=stdout "tests/**/*.test.mjs"');
+    assert.ok(unit > 0, "unit step with both reporters");
+    assert.ok(l[unit + 1].startsWith("name: v2 unit tests"), "step name kept for e2e/checks/ci-config.mjs");
+  });
+
   // D-RN-GEM-1: v2.0.0-next.2 smoke hung on the gemini step until the 20-minute job timeout cancelled the job, so
   // continue-on-error never applied. The tier-2 gemini step has its own short timeout.
   test("release.yml: the tier-2 gemini smoke step has its own timeout under the job timeout (D-RN-GEM-1)", () => {
