@@ -10,7 +10,7 @@ import "./e2e/_parity-net-shim.mjs";
 import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readFileSync, realpathSync, existsSync, unlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readFileSync, realpathSync, existsSync, unlinkSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { readAutoMemory } from "../src/core/index/auto-memory.ts";
@@ -2387,6 +2387,95 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           const purged = await ctxPurge.handler({ source: handle }, c);
           assert.ok(Buffer.byteLength(purged.text) < 512 && !purged.text.includes(wide), purged.text.slice(0, 300));
           assert.ok(purged.text.includes("deleted") && !purged.text.includes("deleted 0 rows"), purged.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1489 (@y-chell, #1343 comment): ctx_index appends a new source when a label is indexed again (D-V1DIFF-REINDEX-1),
+      // and each source gets its own handle (D-LABEL-HANDLE-1). A handle names that one source; a label names every
+      // source with it. Two sources share the label "snapshot": s1 holds OLD, s2 holds NEW.
+      async function snapshotPair(root) {
+        const c = ctxFor(root);
+        const a = await ctxIndex.handler({ source: "snapshot", content: "SNAPSHOT phase=OLD" }, c);
+        const b = await ctxIndex.handler({ source: "snapshot", content: "SNAPSHOT phase=NEW" }, c);
+        assert.ok(a.text.startsWith("Indexed 1 source(s), 1 chunk(s) from s1. Label: snapshot"), a.text);
+        assert.ok(b.text.startsWith("Indexed 1 source(s), 1 chunk(s) from s2. Label: snapshot"), b.text);
+        return c;
+      }
+
+      test("#1489 a handle source scopes a ranked search with one query to that one source", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1489a-"));
+        try {
+          const c = await snapshotPair(root);
+          const one = await ctxSearch.handler({ queries: ["SNAPSHOT"], source: "s1" }, c);
+          assert.equal(one.isError, false, one.text);
+          assert.ok(one.text.includes("SNAPSHOT phase=OLD"), "s1 gives its own text: " + one.text);
+          assert.equal(one.text.includes("phase=NEW"), false, "s1 gives no text of s2: " + one.text);
+          const two = await ctxSearch.handler({ queries: ["SNAPSHOT"], source: "s2" }, c);
+          assert.equal(two.isError, false, two.text);
+          assert.ok(two.text.includes("SNAPSHOT phase=NEW"), "s2 gives its own text: " + two.text);
+          assert.equal(two.text.includes("phase=OLD"), false, "s2 gives no text of s1: " + two.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("#1489 a handle source scopes a ranked search with several queries to that one source", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1489b-"));
+        try {
+          const c = await snapshotPair(root);
+          const out = await ctxSearch.handler({ queries: ["SNAPSHOT", "phase"], source: "s1" }, c);
+          assert.equal(out.isError, false, out.text);
+          assert.ok(out.text.includes("SNAPSHOT phase=OLD"), "s1 gives its own text: " + out.text);
+          assert.equal(out.text.includes("phase=NEW"), false, "no query gives text of s2: " + out.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("#1489 a label source still gives every source with that label", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1489c-"));
+        try {
+          const c = await snapshotPair(root);
+          const out = await ctxSearch.handler({ queries: ["SNAPSHOT"], source: "snapshot" }, c);
+          assert.equal(out.isError, false, out.text);
+          assert.ok(out.text.includes("SNAPSHOT phase=OLD"), "the label names s1: " + out.text);
+          assert.ok(out.text.includes("SNAPSHOT phase=NEW"), "the label names s2: " + out.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // The search.mjs twin reads one source by its handle (D-CC-POINTER-2); ctx_search with the same handle gives the same source.
+      test("#1489 the search.mjs twin with a handle gives that one source, as ctx_search does", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1489d-"));
+        try {
+          const ws = join(root, "ws");
+          const data = join(root, "data");
+          const bundle = join(root, "bundle");
+          for (const d of [ws, bundle]) mkdirSync(d, { recursive: true });
+          const shim = join(bundle, C.SEARCH_WRAPPER_FILE);
+          writeFileSync(shim, `import ${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "../src/entries/run.ts")).href)};\n`);
+          const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, TMPDIR: tmpdir(), [C.DATA_DIR_ENV]: data };
+          const twin = (handle) => spawnSync(process.execPath, [shim, handle, "SNAPSHOT", ws], { cwd: tmpdir(), encoding: "utf8", env });
+          // The first twin call opens the store of the ws project; the pair is then indexed into that store.
+          assert.equal(twin("s1").status, 0);
+          const projects = join(data, "projects");
+          const key = readdirSync(projects)[0];
+          const base = ctxFor(root);
+          const c = { ...base, project: { ...base.project, projectKey: key, projectDir: join(projects, key), dbPath: join(projects, key, "context.db") } };
+          await ctxIndex.handler({ source: "snapshot", content: "SNAPSHOT phase=OLD" }, c);
+          await ctxIndex.handler({ source: "snapshot", content: "SNAPSHOT phase=NEW" }, c);
+          for (const [handle, own, other] of [["s1", "phase=OLD", "phase=NEW"], ["s2", "phase=NEW", "phase=OLD"]]) {
+            const s = twin(handle);
+            assert.equal(s.status, 0, s.stderr);
+            assert.ok(s.stdout.includes(own), handle + " twin gives its own text: " + s.stdout);
+            assert.equal(s.stdout.includes(other), false, handle + " twin gives no other text: " + s.stdout);
+            const m = await ctxSearch.handler({ queries: ["SNAPSHOT"], source: handle }, c);
+            assert.ok(m.text.includes(own), handle + " ctx_search gives its own text: " + m.text);
+            assert.equal(m.text.includes(other), false, handle + " ctx_search gives the same source as the twin: " + m.text);
+          }
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
