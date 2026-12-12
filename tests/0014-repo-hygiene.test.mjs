@@ -776,7 +776,7 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     const win = l.indexOf("- name: omp 18.20.0 (native install script, Windows) for the omp fire tests (D-OMP-CI-1)");
     const ver = l.indexOf("- run: omp --version");
     const e2e = l.indexOf("- run: node --test --test-name-pattern \"/omp-\" e2e/cases/GP2-prompt-surface.e2e.mjs e2e/cases/GP3-hooks.e2e.mjs e2e/cases/GP11-doctor-upgrade.e2e.mjs");
-    const unit = l.indexOf("- run: node --test \"tests/**/*.test.mjs\"");
+    const unit = l.indexOf('- run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/_lib/exit-code-reporter.mjs --test-reporter-destination=stdout "tests/**/*.test.mjs"');
     assert.ok(unix > 0 && win > 0, "both install steps");
     assert.ok(l.slice(unix, unix + 3).includes("if: runner.os != 'Windows'"), "unix step skips Windows");
     assert.ok(l.slice(win, win + 3).includes("if: runner.os == 'Windows'"), "Windows step runs on Windows");
@@ -840,7 +840,7 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     const l = lines(read(".github/workflows/ci.yml"));
     const unit = l.indexOf('- run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/_lib/exit-code-reporter.mjs --test-reporter-destination=stdout "tests/**/*.test.mjs"');
     assert.ok(unit > 0, "unit step with both reporters");
-    assert.ok(l[unit + 1].startsWith("name: v2 unit tests"), "step name kept for e2e/checks/ci-config.mjs");
+    assert.ok(l[unit + 1].startsWith("name: v2 unit tests"), "the v2 unit step keeps its name");
   });
 
   // D-RN-GEM-1: v2.0.0-next.2 smoke hung on the gemini step until the 20-minute job timeout cancelled the job, so
