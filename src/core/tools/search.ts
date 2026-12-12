@@ -112,6 +112,12 @@ function unknownSource(db: DbHandle, scope: SearchScope, ctx: ToolContext, given
 interface Named { arg: string | undefined; note: string | null; pick: SourcePick | null; lost: LostBet | null }
 interface LostBet { sessionId: string; key: string; source: string }
 
+// D-HANDLE-SCOPE-1 (#1489): a handle names one stored source, so the ranked path filters by its id; a label keeps
+// every source of that label (D-V1DIFF-REINDEX-1).
+function handleIds(pick: SourcePick | null): number[] | undefined {
+  return pick !== null && pick.via === "handle" && pick.id !== null ? [pick.id] : undefined;
+}
+
 function named(given: string | undefined, pick: SourcePick | null): Named {
   if (given === undefined || pick === null) return { arg: given, note: null, pick: null, lost: null };
   const arg = pick.id !== null && isLongLabel(given) ? sourceHandle(pick.id) : given;
@@ -154,16 +160,16 @@ function pageSize(input: CtxSearchInput): number {
 // `h9` counts the queries that take the H9 path (no query word in the source); with `list` false that path returns no
 // rows, so relevance() can read the source in order first and lists by position only when it does not
 // (D-1372-ORDERED-READ-1).
-function page(db: DbHandle, q: string, input: CtxSearchInput, scope: SearchScope, ctx: ToolContext, offset: number, extra = 0, h9 = { n: 0, list: true }): Hit[] {
+function page(db: DbHandle, q: string, input: CtxSearchInput, scope: SearchScope, ctx: ToolContext, offset: number, extra = 0, h9 = { n: 0, list: true }, ids?: readonly number[]): Hit[] {
   const size = pageSize(input) + extra;
   if (input.source === DECISION_SOURCE && q.trim() === "") {
     return ftsListSource(db, DECISION_SOURCE, scope, ctx.project, ctx.sessionId, size, offset);
   }
-  const hits = ftsQuery(db, q, scope, ctx.project, ctx.sessionId, size, offset, input.source);
+  const hits = ftsQuery(db, q, scope, ctx.project, ctx.sessionId, size, offset, input.source, ids);
   // H9 (D-HL-H9-1): the replace handle line names a source and uses the command as the query. When no query
   // word is in that source, the source's chunks are listed by position, so the handle line always returns rows.
   if (hits.length > 0 || input.source === undefined) return hits;
-  const any = offset === 0 ? hits : ftsQuery(db, q, scope, ctx.project, ctx.sessionId, 1, 0, input.source);
+  const any = offset === 0 ? hits : ftsQuery(db, q, scope, ctx.project, ctx.sessionId, 1, 0, input.source, ids);
   if (any.length > 0) return hits;
   h9.n++;
   if (!h9.list) return [];
@@ -280,15 +286,16 @@ function relevance(db: DbHandle, given: CtxSearchInput, scope: SearchScope, ctx:
   const count = (hits: Hit[], n: number): number => (ms.named ? Math.min(n, hits.length) : contentIn(hits, n));
   // One hit past the page: a `More:` line is printed only when a hit is left behind it (D-SEARCH-SMALL-1).
   const h9 = { n: 0, list: false };
+  const ids = handleIds(nm.pick);
   const listed: number[] = []; // queries on the H9 path, listed by position below unless the source is read in order
   const fetched: Hit[][] = input.queries.map((q, qi) => {
     if (ms.named) {
       const want = offset + size + 1;
-      const content = indexed ? ftsQuery(db, q, scope, ctx.project, ctx.sessionId, want, 0, input.source) : [];
+      const content = indexed ? ftsQuery(db, q, scope, ctx.project, ctx.sessionId, want, 0, input.source, ids) : [];
       return mergeMemory(content, memoryHits(mem, q, want)).slice(offset, want);
     }
     const before = h9.n;
-    const content = page(db, q, input, scope, ctx, offset, 1, h9);
+    const content = page(db, q, input, scope, ctx, offset, 1, h9, ids);
     if (h9.n > before) listed.push(qi);
     return mem.length === 0 ? content : mergeMemory(content, memoryHits(mem, q, MEMORY_HITS));
   });
